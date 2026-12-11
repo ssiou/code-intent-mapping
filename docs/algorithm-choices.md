@@ -12,10 +12,11 @@
 1. [Next-token cross-entropy vs. execution-based reward](#1-next-token-cross-entropy-vs-execution-based-reward-rl-on-test-pass-signals)
 2. [Best-of-N with a verifier vs. process supervision](#2-best-of-n-sampling-with-a-verifier-vs-process-supervision)
 3. [SFT on docstring→function pairs filtered by compilation and Semgrep](#3-supervised-fine-tuning-on-docstring-to-function-pairs-filtered-by-compilation-and-semgrep)
-4. [The self-instruct loop](#4-the-self-instruct-loop-generate-questions-generate-solutions-filter-by-passing-tests)
-5. [SwallowCode's transform-and-retain vs. exclusionary filtering](#5-swallowcodes-transform-and-retain-philosophy-vs-exclusionary-filtering)
-6. [Recommended pipeline order for a first build (7B + HumanEval)](#6-recommended-pipeline-order-for-a-first-build-7b-model--humaneval-sanity-check)
-7. [References](#7-references)
+4. [Intermediate intent as a human-editable plan layer](#4-intermediate-intent-as-a-human-editable-plan-layer)
+5. [The self-instruct loop](#5-the-self-instruct-loop-generate-questions-generate-solutions-filter-by-passing-tests)
+6. [SwallowCode's transform-and-retain vs. exclusionary filtering](#6-swallowcodes-transform-and-retain-philosophy-vs-exclusionary-filtering)
+7. [Recommended pipeline order for a first build (7B + HumanEval)](#7-recommended-pipeline-order-for-a-first-build-7b-model--humaneval-sanity-check)
+8. [References](#8-references)
 
 ---
 
@@ -28,6 +29,7 @@
 | Inference-time compute | Best-of-N filtered by executing available tests, tie-broken by agreement/ORM | Cheapest reliable gain; no extra training needed beyond an optional ORM. |
 | Process supervision (PRM) | Deferred until outcome RL saturates | Step labels are expensive and noisy for code; most of the gain is available from outcome signals first. |
 | First SFT corpus | Docstring→function pairs mined from The Stack (v2), `compile()`-checked, Semgrep-screened, deduplicated, decontaminated | High precision, free labels, and the format matches HumanEval prompts. |
+| Intent representation | An explicit, **human-editable plan** (`plan.md` / `plan` field) between intent and code: `(intent, plan, code)` triples, plans kept only if a plan-only re-derivation passes tests, plus training on edited plans so edits are obeyed; pipeline pauses after the plan at inference (**§4**) | The jump from free text to code hides coupled design decisions (types, edge cases, libraries) inside syntax; a plan makes them visible, checkable and editable without restating the intent. |
 | Second SFT corpus | Self-instruct / OSS-Instruct style synthetic problems, kept only if solutions pass independently generated tests | Closes the "docstring ≠ user intent" distribution gap. |
 | Raw-code curation philosophy | Exclude only what is invalid (doesn't parse, unsafe, license, contaminated); *transform and retain* the rest where budget allows | Low-quality-but-valid code often carries rare algorithms; rewriting keeps them. |
 | Sanity check | HumanEval `pass@1` (greedy) and `pass@10` (sampled), decontaminated, plus HumanEval+ | Small, standard, format-compatible; HumanEval+ exposes test-overfitting. |
@@ -68,7 +70,7 @@ Choice of baseline $b$ defines the algorithm family:
 | GRPO (Shao et al., 2024) | $(R_i - \text{mean}(R_{1..G})) / \text{std}(R_{1..G})$ over a group of $G$ samples per prompt, PPO-style clipping, KL term | No | The pragmatic default for verifiable rewards. |
 | CodeRL (Le et al., 2022) | actor-critic with a learned critic predicting test outcomes | Yes | Early demonstration of test-based RL for code. |
 
-Group-relative baselines matter specifically for code: with binary rewards, a prompt where all $G$ samples pass (or all fail) contributes **zero** advantage — it carries no learning signal. Curate RL prompts so that the SFT model's pass rate is neither ~0 nor ~1 (see §6, Stage 4).
+Group-relative baselines matter specifically for code: with binary rewards, a prompt where all $G$ samples pass (or all fail) contributes **zero** advantage — it carries no learning signal. Curate RL prompts so that the SFT model's pass rate is neither ~0 nor ~1 (see §7, Stage 4).
 
 ```python
 # Group-relative advantages (GRPO-style) and leave-one-out (RLOO-style).
@@ -445,7 +447,7 @@ def extract_pairs(file_src: str) -> list[dict]:
     return out
 ```
 
-`ast.unparse` normalizes formatting and drops comments; if comments matter for your corpus, slice the original source with `ast.get_source_segment` instead. Note that `compile()` only proves *syntactic* validity; `from foo import bar` that does not exist, or a call to an undefined helper, still compiles. That is why step 3's free-name check exists, and why §4 adds execution.
+`ast.unparse` normalizes formatting and drops comments; if comments matter for your corpus, slice the original source with `ast.get_source_segment` instead. Note that `compile()` only proves *syntactic* validity; `from foo import bar` that does not exist, or a call to an undefined helper, still compiles. That is why step 3's free-name check exists, and why §5 adds execution.
 
 ### 3.4 Semgrep as a static-analysis filter
 
@@ -484,7 +486,7 @@ Completion-style (matches HumanEval's "complete this function" interface; loss o
 {"prompt": "def running_max(xs: list[int]) -> list[int]:\n    \"\"\"Return a list whose i-th element is the maximum of xs[:i+1].\n    >>> running_max([1, 3, 2, 5])\n    [1, 3, 3, 5]\n    \"\"\"\n", "completion": "    out, cur = [], float(\"-inf\")\n    for x in xs:\n        cur = max(cur, x)\n        out.append(cur)\n    return out\n", "meta": {"source": "the-stack-v2", "repo": "<owner>/<repo>", "path": "<path>", "license": "<spdx-id>"}}
 ```
 
-Chat-style (for an instruction-following model; the intent is rephrased away from docstring conventions — see §4):
+Chat-style (for an instruction-following model; the intent is rephrased away from docstring conventions — see §5):
 
 ```json
 {"messages": [{"role": "system", "content": "You write correct, self-contained Python."}, {"role": "user", "content": "Write running_max(xs) that returns the running maximum of a list of ints."}, {"role": "assistant", "content": "```python\ndef running_max(xs: list[int]) -> list[int]:\n    out, cur = [], float(\"-inf\")\n    for x in xs:\n        cur = max(cur, x)\n        out.append(cur)\n    return out\n```"}]}
@@ -507,7 +509,7 @@ def to_sft_record(pair: dict) -> dict:
 **Failure modes:**
 
 - **Distribution shift — docstrings are not user intents.** Docstrings are written by the implementer, after the fact, often describing *how* ("Iterates over the cache and evicts stale keys") or restating the name ("Gets the user."). Real users state *what*, underspecify, and mix in constraints. A model trained only here does well on HumanEval-style prompts and worse on conversational requests.
-- **Recall loss.** Requiring docstrings + self-containedness + clean Semgrep discards the vast majority of functions — including undocumented but algorithmically rich code. (§5 addresses this.)
+- **Recall loss.** Requiring docstrings + self-containedness + clean Semgrep discards the vast majority of functions — including undocumented but algorithmically rich code. (§6 addresses this.)
 - **No correctness signal.** Compiling ≠ working. Repos contain buggy functions with confident docstrings.
 - **Semgrep is a pattern matcher.** It has false positives (dropping fine code, e.g. `eval` in a sandboxed calculator) and false negatives (it does not prove absence of vulnerabilities). Treat it as a quality prior, not a guarantee.
 - **Contamination.** HumanEval-like problems are common on GitHub; skipping decontamination inflates the sanity check.
@@ -534,9 +536,268 @@ with open("samples/stack-v2-docstring-pairs.jsonl") as fh:
 ```
 
 ---
-## 4. The Self-Instruct Loop (Generate Questions, Generate Solutions, Filter by Passing Tests)
 
-### 4.1 The flywheel
+## 4. Intermediate Intent as a Human-Editable Plan Layer
+
+§3 trains the model on `(docstring → code)`. That interface hides a lot of decisions inside the code tokens. This section adds an explicit, *editable* intermediate representation between the user's intent and the program, and describes how to synthesize supervision for it, how to filter that supervision, and what it changes in training and at inference time.
+
+### 4.1 Why the jump from free-text intent to code is too large
+
+Take the intent *"Return the median of a list of numbers."* A model that emits code directly must silently settle, inside the first few tokens and then consistently for the rest of the program:
+
+| Decision | Options hidden in the code |
+|---|---|
+| Input contract | `list[int]` only, or any `Iterable[float]`? mutate the input or copy? |
+| Edge cases | empty list → raise `ValueError`, return `None`, or return `0.0`? NaNs? one element? |
+| Output schema | `float` always, or `int` when the median is integral? |
+| Error handling | validate types, or let `TypeError` propagate? |
+| Library choices | `statistics.median`, `numpy.median`, or manual sort (stdlib-only constraint)? |
+
+These choices are **coupled** (library choice determines edge-case behaviour: `statistics.median([])` raises `StatisticsError`, `numpy.median([])` returns `nan` with a warning) and **entangled with syntax** (the decision to return `None` for empty input is a single `return` statement the user can only discover by reading code). Under cross-entropy (§1), the loss on those tokens is also indistinguishable from loss on cosmetic tokens, so the model gets no explicit pressure to represent the decision as a decision. Underspecified intent plus one-shot emission therefore yields a plausible-but-arbitrary resolution of each ambiguity, and the user can only correct it by re-prompting and hoping the model resolves the others the same way.
+
+An explicit intermediate representation **separates *what is being decided* from *how it is expressed in syntax***. Ambiguity becomes visible as a line of text; resolution of that ambiguity becomes something that can be checked, changed, and logged.
+
+### 4.2 Plan-then-code generation (and how it differs from a hidden scratchpad)
+
+Let $x$ be the intent, $z$ the plan and $c$ the code. Direct generation models $p_\theta(c \mid x)$. Plan-then-code introduces $z$ as a latent variable and factorizes
+
+$$
+p_\theta(c \mid x) \;=\; \sum_{z} p_\theta(z \mid x)\, p_\theta(c \mid x, z) \;\approx\; p_\theta(\hat z \mid x)\, p_\theta(c \mid x, \hat z), \qquad \hat z \sim p_\theta(\cdot \mid x)
+$$
+
+In practice this is **two-stage decoding** $x \to \hat z \to c$: decode the plan (greedy or sampled), then decode the code conditioned on both. The sum over $z$ is never computed; the single-sample approximation is exactly what makes the plan a *stable object* that can be shown to a human and edited. Prompt-only plan-then-implement was studied for code by Jiang et al. (2023, "Self-planning Code Generation with Large Language Models"); here the plan is a trained, first-class output.
+
+The plan is **plain text emitted before the code block**, in a fixed, parseable layout (headings for inputs / output / edge cases / libraries / steps, one bullet per decision). Two contrasts:
+
+| | Hidden / ephemeral scratchpad | Plan as an artifact |
+|---|---|---|
+| Visibility | Discarded or hidden from the user | Shown; stored next to the example |
+| Editability | None; regeneration re-samples the reasoning | Edit any bullet, regenerate code from it |
+| Faithfulness | Not enforced; can be post-hoc rationalization | Measured and filtered (§4.4) |
+| Training signal | Usually only the final answer is supervised | Plan tokens and code tokens are both supervised, separately masked (§4.5) |
+| Cost | Reasoning tokens | Plan tokens, kept short (tens of lines), plus an optional human pause |
+
+Plans are *decision records*, not step-by-step code in prose. A plan that restates every line of code adds length without adding information and defeats the purpose (the filter in §4.4 measures this).
+
+### 4.3 Human editability as a first-class design goal
+
+The plan must live as a **separate artifact**, e.g. a `plan.md` file or a structured `plan` field in the JSONL record, not in code comments and not in hidden tokens:
+
+- **Comments are attached to code**, so editing them means editing code, which defeats the point; they also get stripped by formatters, linters and our own `ast.unparse` normalization (§3.3).
+- **Hidden tokens cannot be shown or edited.** If the user cannot see the decision, they cannot change it.
+- **A separate artifact is diffable and versionable.** Plan edits can be reviewed like any other text change, stored with the generated code, and reused as training data (§4.5).
+- **It is the contract.** Tests, reviews and later regeneration can all refer to the plan rather than to the original free-text request.
+
+Human-in-the-loop workflow:
+
+1. The user submits the intent: *"Return the median of a list of numbers."*
+2. The model emits a plan and **pauses**. The user sees: inputs `xs: list of int/float`; output `float`; edge case `empty list: raise ValueError`; library `none (sort manually)`.
+3. The user edits two bullets: edge case → `empty list: return None`; library → ``statistics.median`` from the stdlib; and updates the dependent step.
+4. The model regenerates code **from the revised plan alone**. The original intent need not be restated; if it is included, it may now be stale in places, and the model must prefer the plan wherever the two disagree (§4.5).
+
+Because only the changed bullets differ, the user has expressed a precise change in two lines rather than rewriting a prompt and hoping everything else stays put.
+
+### 4.4 Data synthesis: plans from existing `(docstring, code)` pairs
+
+The pairs from §3 already contain the intent (docstring) and the implementation (code). Plan supervision is obtained by **back-filling the middle**:
+
+1. **Generate.** Prompt a strong model with `(docstring, code)` and ask for a plan in the fixed layout: decisions the code *makes* (input types, edge-case behaviour that actually appears in the code, output schema, imports used, key steps) — described in prose, without pasting code. Ask it to flag behaviour that the docstring does not specify but the code fixes.
+2. **Filter for plan faithfulness.** A plan generated *after seeing the code* can be a post-hoc rationalization: vague, wrong about what the code does, or silent on a decision that matters. Test it with a **plan-only re-derivation**: give a code generator *only* the plan and the signature (not the original code, and not the docstring), sample $k$ programs, and execute them against tests. Keep the record if the programs reproduce the original code's behaviour.
+3. **Where the tests come from.** Existing unit tests if the repository has them; otherwise differential testing: run the original function on probe inputs (from a type-driven or model-written input generator, plus edge cases) and use its outputs as the oracle. Because the original code defines the oracle, a faithful plan must pin down *its* edge-case behaviour — which is exactly what makes the plan useful as an editable decision record.
+4. **Reject plans that leak the answer.** If a plan reproduces long verbatim runs of the code, trivial pass rates say nothing; measure n-gram overlap between plan and code and drop high-overlap plans.
+5. **Log** pass rate, copy ratio, and plan length in `meta` for ablation and weighting.
+
+```python
+# ⚠ untrusted execution — reuses execution_reward() from §1.5 (sandbox it, see §1.4).
+import re
+from typing import Callable
+
+LLM = Callable[[str], str]
+
+def ngram_overlap(plan_md: str, code: str, n: int = 6) -> float:
+    """Fraction of the code's token n-grams that also appear verbatim in the plan."""
+    tok = lambda t: re.findall(r"\w+|\S", t)
+    pt, ct = tok(plan_md), tok(code)
+    grams = lambda t: {tuple(t[i:i + n]) for i in range(len(t) - n + 1)}
+    cg = grams(ct)
+    return len(cg & grams(pt)) / len(cg) if cg else 0.0
+
+def plan_faithfulness(plan_md: str, signature: str, tests: list[str], gen: LLM,
+                      k: int = 8, max_copy: float = 0.3) -> dict:
+    """Can a generator that sees ONLY the signature + plan (never the original code or
+    docstring) re-derive code that passes the tests that the original code passes?"""
+    prompt = f"<plan>\n{plan_md}</plan>\nImplement exactly this plan.\n{signature}\n"
+    samples = [gen(prompt) for _ in range(k)]
+    passes = [execution_reward(s, tests, partial_credit=False) == 1.0 for s in samples]
+    copied = max((ngram_overlap(plan_md, s) for s in samples), default=0.0)
+    return {"pass_rate": sum(passes) / k,
+            "copy_ratio": copied,                       # high => plan is just code in disguise
+            "keep": sum(passes) / k >= 0.5 and copied <= max_copy}
+```
+
+What the filter catches: **underspecified plans** (the generator makes a different choice, tests fail), **wrong plans** (the plan describes behaviour the code doesn't have), and **plans that are code in disguise** (high copy ratio). What it does *not* catch: behaviours the tests don't exercise. Test strength matters here exactly as in §5.1, so apply the same mutation-based check to the oracle where tests are generated. Run the same decontamination against HumanEval/MBPP as for every other stage (§3.2), and keep plan synthesis on pairs that already passed the §3 compile and Semgrep filters. Check the frontier model's terms of use before training on its outputs.
+
+### 4.5 Training format and inference UX
+
+**From pairs to triples.** SFT records change from `(intent, code)` to `(intent, plan, code)`. Each triple yields two supervised sequences, with loss only on the completion of each:
+
+| Example | Prompt (no loss) | Completion (loss) | Objective |
+|---|---|---|---|
+| intent → plan | `<intent>…</intent><plan>` | plan text, `</plan>` | $-\log p_\theta(z \mid x)$ |
+| (intent, plan) → code | `<intent>…</intent><plan>…</plan><code>` | code, `</code>` | $-\log p_\theta(c \mid x, z)$ |
+
+Both can be packed into one sequence with a mask over the intent span (and, if desired, no mask over plan and code), which gives $\mathcal{L} = -\log p_\theta(z \mid x) - \log p_\theta(c \mid x, z)$. Keep the plan-token weight modest so that long plans do not dominate the loss.
+
+**Train on edited plans, or the model will ignore edits.** If every training example has a plan that is perfectly consistent with its intent, the cheapest strategy for the model is to attend to the intent and treat the plan as decoration. To make plans *binding*:
+
+- **Synthesize edits.** Take a faithful record, ask a model to apply a realistic edit to the plan (change an edge case, swap a library, add a constraint), regenerate code from the edited plan, and verify it: run the original tests where the edit doesn't affect them, and use tests adjusted for the edit where it does (e.g. `median([]) is None`). Keep only verified `(intent, edited plan, new code)` triples, tagged `meta.edit = true`.
+- **Keep the stale intent in some examples.** The original intent now disagrees with the plan; the target code follows the plan. Also include examples with the intent omitted entirely (the regeneration prompt below).
+- **Loss on code only for these examples.** The edited plan is a human input, not something the model should learn to produce, so mask it.
+- **Measure obedience.** Track the fraction of edited-plan test cases satisfied (edit adherence) alongside HumanEval; a drop on HumanEval with high edit adherence is acceptable at some stages, the reverse is a warning that the plan is being ignored.
+
+**Inference UX.** (1) Generate from `<intent>` until `</plan>`; (2) stop and present `plan.md` for approval or editing; (3) on approval, generate the code with the (possibly edited) plan in the prompt; (4) store `plan.md` next to the code. For non-interactive use (benchmarks, RL rollouts), skip the pause and sample the plan automatically; evaluate HumanEval both ways to show the plan layer is not hurting automatic mode. Because later stages (§1 RL, §2 Best-of-N) score the final program, they apply unchanged to the two-stage output; with a plan present, you can additionally apply Best-of-N over *plans* (cheap to inspect) before sampling code, or a step-level scorer (§2.3) over plan bullets.
+
+### 4.6 Snippet: schema, plan.md rendering and prompt templates
+
+```python
+"""Plan-layer data schema + prompt templates (stdlib only; no model calls)."""
+import json
+from dataclasses import dataclass, field, asdict
+
+PLAN_FIELDS = ("inputs", "output", "edge_cases", "libraries", "steps")   # structured plan keys
+
+@dataclass
+class PlanRecord:
+    intent: str                                  # free-text request (x)
+    plan: dict                                   # structured plan (z): PLAN_FIELDS -> list[str]
+    code: str                                    # target program (c)
+    meta: dict = field(default_factory=dict)     # provenance, faithfulness score, edit flag, ...
+
+    def to_json(self) -> str:
+        return json.dumps(asdict(self), ensure_ascii=False)
+
+    @staticmethod
+    def from_json(line: str) -> "PlanRecord":
+        return PlanRecord(**json.loads(line))
+
+def render_plan_md(plan: dict) -> str:
+    """The human-editable artifact (plan.md). One bullet per decision, stable headings."""
+    parts = []
+    for key in PLAN_FIELDS:
+        parts.append(f"## {key.replace('_', ' ').title()}")
+        parts += [f"- {item}" for item in plan.get(key, [])]
+        parts.append("")
+    return "\n".join(parts).strip() + "\n"
+
+def parse_plan_md(md: str) -> dict:
+    """Inverse of render_plan_md, so a human edit of plan.md round-trips to structured form."""
+    plan, key = {k: [] for k in PLAN_FIELDS}, None
+    for line in md.splitlines():
+        if line.startswith("## "):
+            key = line[3:].strip().lower().replace(" ", "_")
+        elif line.startswith("- ") and key in plan:
+            plan[key].append(line[2:].strip())
+    return plan
+
+# ---- prompt templates -------------------------------------------------------
+PLAN_PROMPT = "<intent>\n{intent}\n</intent>\n<plan>\n"                       # x -> z
+CODE_PROMPT = PLAN_PROMPT + "{plan_md}</plan>\n<code>\n"                     # (x, z) -> c
+REGEN_PROMPT = "<plan>\n{plan_md}</plan>\n<code>\n"                          # edited z -> c (no intent)
+
+def training_examples(rec: PlanRecord) -> list[dict]:
+    """One triple -> two SFT examples; loss is applied only to `completion`."""
+    plan_md = render_plan_md(rec.plan)
+    return [
+        {"prompt": PLAN_PROMPT.format(intent=rec.intent),
+         "completion": plan_md + "</plan>\n", "task": "intent_to_plan"},
+        {"prompt": CODE_PROMPT.format(intent=rec.intent, plan_md=plan_md),
+         "completion": rec.code + "</code>\n", "task": "plan_to_code"},
+    ]
+
+def edited_plan_example(original: PlanRecord, edited_plan: dict, new_code: str,
+                        keep_stale_intent: bool = True) -> dict:
+    """Train the model to obey the edited plan even when the intent text is now stale."""
+    plan_md = render_plan_md(edited_plan)
+    prompt = (CODE_PROMPT.format(intent=original.intent, plan_md=plan_md) if keep_stale_intent
+              else REGEN_PROMPT.format(plan_md=plan_md))
+    return {"prompt": prompt, "completion": new_code + "</code>\n", "task": "edited_plan_to_code"}
+
+if __name__ == "__main__":
+    rec = PlanRecord(
+        intent="Return the median of a list of numbers.",
+        plan={"inputs": ["`xs`: list of int/float"],
+              "output": ["float; mean of the two middle values for even length"],
+              "edge_cases": ["empty list: raise ValueError"],
+              "libraries": ["none (sort manually)"],
+              "steps": ["sort a copy of `xs`", "pick middle element(s)", "average if even length"]},
+        code=("def median(xs):\n    if not xs:\n        raise ValueError('empty')\n"
+              "    s = sorted(xs)\n    n = len(s)\n    mid = n // 2\n"
+              "    return float(s[mid]) if n % 2 else (s[mid - 1] + s[mid]) / 2\n"),
+        meta={"source": "illustrative", "faithfulness": None})
+
+    # 1. JSONL round-trip and the two training examples
+    assert PlanRecord.from_json(rec.to_json()) == rec
+    ex_plan, ex_code = training_examples(rec)
+    assert ex_plan["prompt"].endswith("<plan>\n") and ex_code["prompt"].endswith("<code>\n")
+
+    # 2. Human edits plan.md: change an edge case and swap the library choice
+    md = render_plan_md(rec.plan)
+    edited_md = (md.replace("- empty list: raise ValueError", "- empty list: return None")
+                   .replace("- none (sort manually)", "- `statistics.median` from the stdlib"))
+    edited_plan = parse_plan_md(edited_md)
+    assert edited_plan["edge_cases"] == ["empty list: return None"]
+    edited_plan["steps"] = ["return `statistics.median(xs)`, or None for an empty list"]  # keep steps consistent
+    edited_md = render_plan_md(edited_plan)
+
+    # 3. Regeneration prompt: built from the edited plan only (no need to restate the intent)
+    print(REGEN_PROMPT.format(plan_md=render_plan_md(edited_plan)))
+
+    # 4. A code target that satisfies the edited plan, used as an edited-plan training example
+    new_code = ("import statistics\n\ndef median(xs):\n    return statistics.median(xs) if xs else None\n")
+    ex_edit = edited_plan_example(rec, edited_plan, new_code)
+    ns_old, ns_new = {}, {}
+    exec(rec.code, ns_old); exec(new_code, ns_new)
+    assert ns_old["median"]([3, 1, 2]) == 2.0 and ns_new["median"]([3, 1, 2]) == 2
+    assert ns_new["median"]([]) is None
+    try:
+        ns_old["median"]([])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("original plan requires ValueError")
+    print(json.dumps(ex_edit)[:120] + " ...")
+    print("OK")
+```
+
+The JSONL record produced by `to_json()` for the example looks like this (wrapped for readability; it is one line in the file):
+
+```json
+{"intent": "Return the median of a list of numbers.",
+ "plan": {"inputs": ["`xs`: list of int/float"], "output": ["float; mean of the two middle values for even length"],
+          "edge_cases": ["empty list: raise ValueError"], "libraries": ["none (sort manually)"],
+          "steps": ["sort a copy of `xs`", "pick middle element(s)", "average if even length"]},
+ "code": "def median(xs):\n    if not xs:\n        raise ValueError('empty')\n    ...",
+ "meta": {"source": "illustrative", "faithfulness": null}}
+```
+
+### 4.7 Trade-offs and failure modes
+
+| Risk | Detail | Mitigation |
+|---|---|---|
+| Plan–code inconsistency | The code ignores the plan, or the plan silently contradicts the intent | Faithfulness filter (§4.4); edited-plan training (§4.5); measure edit adherence |
+| Post-hoc rationalization | Plans written after seeing code sound plausible but add nothing | Plan-only re-derivation test; drop high-copy plans |
+| Over-long plans | Plan tokens dominate loss and latency | Fixed layout, bullet caps, loss weight on plan tokens |
+| Plan errors propagate | A wrong plan makes correct code impossible | Sample several plans; show plan to the human; verify downstream with execution (§1.5) |
+| Edit synthesis bias | Synthetic edits are easier than real ones | Mix edits from several generator models; audit a sample by hand; later collect real edits from users |
+| Added cost | One more generation per example and a human pause | Optional pause; automatic mode for benchmarks and RL |
+
+---
+
+---
+
+## 5. The Self-Instruct Loop (Generate Questions, Generate Solutions, Filter by Passing Tests)
+
+### 5.1 The flywheel
 
 Self-Instruct (Wang et al., 2022) bootstraps instruction data from a model's own generations, seeded by a small pool of examples. For code, the most effective variant seeds from **real code**: OSS-Instruct (Magicoder; Wei et al., 2023) shows the model a random open-source snippet and asks it to invent a problem *inspired by* it, which injects the diversity of real-world code into the synthetic intents. Unlike general self-instruct, code gives us an automatic correctness oracle — execution — so the loop can reject bad samples instead of trusting them.
 
@@ -565,7 +826,7 @@ Key design choices:
 - **Test-strength check via mutation:** apply simple mutations to a passing solution (flip a comparison, off-by-one a constant, swap `and`/`or`). If the tests still pass on most mutants, the tests are too weak — discard or regenerate them.
 - **Iterate:** after each SFT round, the stronger model produces harder problems and higher pass rates (rejection-sampling fine-tuning / expert iteration). Track diversity each round.
 
-### 4.2 Failure modes
+### 5.2 Failure modes
 
 | Failure | Symptom | Mitigation |
 |---|---|---|
@@ -577,7 +838,7 @@ Key design choices:
 | Model-specific bias | Data inherits the generator's style and blind spots | Mix with human-written data (§3); use a different/stronger generator for problems than for solutions when possible |
 | Licensing / terms | Synthetic data produced by a model whose terms restrict training use | Check the generator model's license before using its outputs for training |
 
-### 4.3 Snippet: one iteration of the loop
+### 5.3 Snippet: one iteration of the loop
 
 ```python
 # ⚠ untrusted execution — uses execution_reward() and behaviour_signature() from §1.5 / §2.2.
@@ -665,13 +926,13 @@ Recording `pass_rate` per problem pays off later: problems with pass rate in rou
 
 ---
 
-## 5. SwallowCode's Transform-and-Retain Philosophy vs. Exclusionary Filtering
+## 6. SwallowCode's Transform-and-Retain Philosophy vs. Exclusionary Filtering
 
-### 5.1 Exclusionary filtering
+### 6.1 Exclusionary filtering
 
 The dominant approach to curating code pre-training data is to **score and drop**: heuristic rules (line length, alphanumeric fraction, auto-generated markers), perplexity filters, linters, and learned quality classifiers trained on LLM annotations (e.g. the FineWeb-Edu / Stack-Edu family). Whatever falls below threshold is discarded. This is cheap per sample and easy to reason about, but it is lossy in a specific way: "low quality" scores correlate with *style* (no docstrings, bad names, global state, missing type hints) at least as much as with *algorithmic content*. A competent but ugly implementation of, say, a suffix automaton or an interval tree is likely to be thrown away, and with it a rare algorithm the model may see few other examples of.
 
-### 5.2 SwallowCode: transform and retain
+### 6.2 SwallowCode: transform and retain
 
 SwallowCode (Fujii et al., *Rewriting Pre-Training Data Boosts LLM Performance in Math and Code*, arXiv:2505.02881) frames the alternative explicitly. Its abstract contrasts "prior methods that rely on exclusionary filtering or limited transformations" with a **transform-and-retain** approach that "refines low-quality code, maximizing data utility". Concretely, the pipeline applied to Python files from `the-stack-v2-train-smol-ids` has four stages:
 
@@ -687,7 +948,7 @@ Two points are important to get right when applying this idea in our repo:
 - **SwallowCode is not "no filtering".** It still *excludes* what is invalid (doesn't compile) or far below a lint bar; the transform-and-retain principle applies to the large middle band of valid-but-messy code. The right reading is "exclude only what cannot be repaired cheaply; transform the rest".
 - **SCOR intentionally changes semantics at the margin** (e.g. algorithmic optimization, adding examples). SwallowCode targets *pre-training* data, where the goal is high-quality code to learn from, not a faithful copy of the original. If we reuse the rewritten code as (intent, solution) supervision, or want the rewrite to keep the original's behaviour, we need our own **semantic-drift guard** — the differential-testing step below is *our* addition, not part of the published SwallowCode pipeline.
 
-### 5.3 Trade-offs
+### 6.3 Trade-offs
 
 | | Exclusionary filtering | Transform-and-retain |
 |---|---|---|
@@ -698,7 +959,7 @@ Two points are important to get right when applying this idea in our repo:
 | Licensing | Original file, original license | Derived work of the original *and* subject to the rewriter model's output terms (SwallowCode is released under the Llama 3.3 Community License for this reason) |
 | Best use | First-pass removal of invalid / unsafe / contaminated data | Turning the retained middle band into high-utility training text |
 
-### 5.4 Snippet: exclusionary drop vs. transform-and-retain with a drift guard
+### 6.4 Snippet: exclusionary drop vs. transform-and-retain with a drift guard
 
 ```python
 # ⚠ untrusted execution when differential testing. `rewrite` is any LLM call.
@@ -744,9 +1005,9 @@ Logging the `status` lets you measure what fraction of the corpus is verified vs
 
 ---
 
-## 6. Recommended Pipeline Order for a First Build (7B Model + HumanEval Sanity Check)
+## 7. Recommended Pipeline Order for a First Build (7B Model + HumanEval Sanity Check)
 
-### 6.1 Ground rules for the sanity check
+### 7.1 Ground rules for the sanity check
 
 - **HumanEval** (Chen et al., 2021): 164 hand-written Python problems with hidden tests. Report `pass@1` (greedy decoding, or the unbiased estimator with $n$ samples at low temperature) and `pass@10` (unbiased estimator from $n \ge 20$ samples per problem at a higher temperature; Chen et al. used $T=0.2$ for pass@1 and $T=0.8$ for pass@100).
 - Also report **HumanEval+** (EvalPlus; Liu et al., 2023), which adds many more tests per problem; a large gap between HumanEval and HumanEval+ means you are training toward weak tests.
@@ -766,30 +1027,30 @@ print(pass_at_k(n=20, c=3, k=1))    # 0.15
 print(pass_at_k(n=20, c=3, k=10))   # ~0.89
 ```
 
-### 6.2 Base model
+### 7.2 Base model
 
 Start from a **7B-class code-pretrained base** rather than a general chat model: candidates include StarCoder2-7B (trained on The Stack v2, so its data lineage matches this repo's sources), or another openly licensed 7B code base (e.g. from the Qwen-Coder or DeepSeek-Coder families). Check each model's license and published data documentation; prefer one with a documented decontamination policy, and *measure* its HumanEval baseline yourself with your harness rather than relying on reported numbers.
 
-### 6.3 The stages
+### 7.3 The stages
 
 | # | Stage | What you do | Why it goes here | HumanEval gate before moving on |
 |---|---|---|---|---|
 | 0 | **Harness & baseline** | Sandboxed executor (§1.4–1.5), pass@k evaluation on HumanEval / HumanEval+ / MBPP, decontamination n-gram index | Everything downstream depends on a trustworthy executor and an uncontaminated eval | Reproduce the base model's pass@1 within noise across two runs; executor handles timeouts/crashes |
-| 1 | **Base curation & decontamination** | Python subset of The Stack v2 → license/opt-out filtering → `compile()` → dedup (exact + MinHash) → Semgrep → decontamination. *Optional:* short continual pre-training on curated data or released SwallowCode (§5) | Every later stage mines or seeds from this corpus; contamination introduced here silently inflates every later number | If continual pre-training is done: base pass@1 does not drop; otherwise just confirm 0 overlaps with benchmark n-grams |
+| 1 | **Base curation & decontamination** | Python subset of The Stack v2 → license/opt-out filtering → `compile()` → dedup (exact + MinHash) → Semgrep → decontamination. *Optional:* short continual pre-training on curated data or released SwallowCode (§6) | Every later stage mines or seeds from this corpus; contamination introduced here silently inflates every later number | If continual pre-training is done: base pass@1 does not drop; otherwise just confirm 0 overlaps with benchmark n-grams |
 | 2 | **Docstring SFT** (§3) | Fine-tune on compile+Semgrep-filtered docstring→function pairs, completion-style, loss on completion only, 1–3 epochs | Cheapest dense signal; teaches the exact signature+docstring→body interface and reliable formatting (no prose, correct indentation, stops at function end) | pass@1 ≥ base; syntax-error rate on HumanEval samples near zero; pass@10 should not collapse |
-| 3 | **Self-instruct + execution-filtered SFT** (§4) | Use the Stage-2 model (or a stronger permitted generator) to produce OSS-Instruct-style problems seeded from Stage-1 code; keep only test-passing, mutation-robust, agreed-upon, decontaminated samples; SFT on a mix with Stage-2 data (chat format). Record per-problem pass rates | Closes the docstring→user-intent gap; adds a correctness filter that Stage 2 lacks; produces the problem+test pool that RL needs | pass@1 improves over Stage 2 on HumanEval *and* HumanEval+ (gap not widening); MBPP improves; diversity metrics stable across iterations |
+| 3 | **Self-instruct + execution-filtered SFT** (§5) | Use the Stage-2 model (or a stronger permitted generator) to produce OSS-Instruct-style problems seeded from Stage-1 code; keep only test-passing, mutation-robust, agreed-upon, decontaminated samples; SFT on a mix with Stage-2 data (chat format). *If the plan layer is enabled (§4), synthesize and faithfulness-filter plans for the Stage-2/3 data and train on `(intent, plan, code)` triples plus edited-plan examples.* Record per-problem pass rates | Closes the docstring→user-intent gap; adds a correctness filter that Stage 2 lacks; produces the problem+test pool that RL needs | pass@1 improves over Stage 2 on HumanEval *and* HumanEval+ (gap not widening); MBPP improves; diversity metrics stable across iterations |
 | 4 | **Execution-based RL** (§1) | GRPO or RLOO, $G \approx 8$–16 samples per prompt, reward = binary test pass (partial credit only for warm-up), KL to Stage-3 policy, prompts drawn from Stage-3 problems with SFT pass rate in roughly $(0.1, 0.8)$; hidden tests for reward, anti-hacking checks | RL needs a policy that already succeeds sometimes (otherwise all-zero rewards give no gradient) and a large pool of problems with trustworthy tests — both are outputs of Stages 2–3 | pass@1 up; HumanEval+ up by a similar amount (else: reward hacking or weak tests); watch pass@10 — if it falls while pass@1 rises, diversity is collapsing (raise KL/entropy, lower LR, stop earlier) |
 | 5 | **Best-of-N inference-time verification** (§2.1–2.2) | Sample $N$ (e.g. 10–50) at $T \approx 0.6$–0.8; filter by docstring examples, cluster by behaviour on probe inputs, tie-break with an ORM trained on Stage-3/4 execution labels | Needs a policy with good pass@N (which RL and SFT provided) and labelled samples to train an ORM; zero training risk to the policy | Selected-answer pass@1 should approach the policy's pass@N; report "BoN@N" separately from model pass@1 — never mix them |
 | 6 | **Optional: PRM** (§2.3–2.5) | MC-rollout step labels on failed/partially-correct solutions; train a PRM head; use for step-level beam search or as dense RL reward | Only worthwhile once outcome RL plateaus; expensive to label; most useful for longer programs | Must beat Stage-5 BoN at *equal inference compute*; otherwise keep Stage 5 |
 
-### 6.4 Why this order
+### 7.4 Why this order
 
 - **Cheap and dense before expensive and sparse.** SFT signals (Stages 2–3) shape the output distribution at low cost; RL (Stage 4) then refines what the model can already sometimes do. Running RL from the raw base wastes most rollouts on unparseable or off-format outputs.
 - **Each stage manufactures the next stage's inputs.** Stage 1 provides seeds; Stage 2 provides a generator good enough to self-instruct; Stage 3 provides problems with tests and difficulty estimates for RL; Stages 3–4 provide execution-labelled samples for the ORM/PRM.
 - **Inference-time methods last.** Best-of-N and PRM search multiply the value of a good policy; they cannot substitute for one, and evaluating them on a moving policy confounds attribution.
 - **Gate on HumanEval *and* HumanEval+ every time.** Divergence between the two is the earliest warning of test-overfitting, which every stage after Stage 2 is exposed to.
 
-### 6.5 Minimal stage checklist
+### 7.5 Minimal stage checklist
 
 ```text
 [ ] Stage 0  executor sandboxed (no network, rlimits, container); pass@k matches reference implementation
@@ -803,7 +1064,7 @@ Start from a **7B-class code-pretrained base** rather than a general chat model:
 
 ---
 
-## 7. References
+## 8. References
 
 All arXiv identifiers below were checked against arxiv.org when this document was written.
 
@@ -813,6 +1074,7 @@ All arXiv identifiers below were checked against arxiv.org when this document wa
 - Chen, M. et al. (2021). *Evaluating Large Language Models Trained on Code.* arXiv:2107.03374. (HumanEval, pass@k)
 - Cobbe, K. et al. (2021). *Training Verifiers to Solve Math Word Problems.* arXiv:2110.14168.
 - Fujii, K. et al. (2025). *Rewriting Pre-Training Data Boosts LLM Performance in Math and Code.* arXiv:2505.02881. (SwallowCode, SwallowMath). Dataset: `tokyotech-llm/swallow-code` on Hugging Face.
+- Jiang, X. et al. (2023). *Self-planning Code Generation with Large Language Models.* arXiv:2303.06689.
 - Kocetkov, D. et al. (2022). *The Stack: 3 TB of permissively licensed source code.* arXiv:2211.15533.
 - Le, H. et al. (2022). *CodeRL: Mastering Code Generation through Pretrained Models and Deep Reinforcement Learning.* arXiv:2207.01780.
 - Li, Y. et al. (2022). *Competition-Level Code Generation with AlphaCode.* arXiv:2203.07814.
