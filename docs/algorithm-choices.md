@@ -513,6 +513,26 @@ def to_sft_record(pair: dict) -> dict:
 - **Contamination.** HumanEval-like problems are common on GitHub; skipping decontamination inflates the sanity check.
 - **Context dependence.** Methods referencing `self.*` or module-level helpers produce completions that cannot be understood from the prompt alone; either include context or drop them.
 
+### 3.7 Illustrative anchors: five real pairs from The Stack v2
+
+> **Samples file:** [`samples/stack-v2-docstring-pairs.jsonl`](../samples/stack-v2-docstring-pairs.jsonl) — five docstring→function pairs, one JSON object per line with the fields `docstring`, `function`, `source_repo` and `license`.
+>
+> These five pairs are **illustrative anchors, not the training corpus.** They exist to make the record format and the "short, self-contained, compiles on Python 3.10" bar concrete. Training uses the full filtered extraction described in §3.2.
+
+How the samples were obtained: file lists (blob ids, repository names, detected licenses) came from [`HuggingFaceTB/stack-edu`](https://huggingface.co/datasets/HuggingFaceTB/stack-edu) (Python config), which is filtered from The Stack v2. The file contents were then fetched from the Software Heritage S3 bucket (`https://softwareheritage.s3.amazonaws.com/content/<blob_id>`), and each blob's SHA-1 was checked against its `blob_id`. The functions are copied verbatim from those blobs. The `bigcode/the-stack-v2*` datasets are gated and were not used. Each sample's `license` is the single SPDX identifier Stack-Edu's license detection reported for that file; this is detection metadata, not legal advice.
+
+Selection constraints: top-level functions with a docstring of at least six words, fewer than 15 lines, no decorators, and only stdlib dependencies. Each function was checked with `compile()`, parsed with `ast.parse(..., feature_version=(3, 10))`, executed in an empty namespace, and checked to have no free names beyond builtins, its parameters and its own imports. All five also passed under CPython 3.10.22. Samples were picked to cover numeric code, string manipulation, data structures, edge-case handling and stdlib use. Docstrings can be imperfect descriptions of behaviour — the stdlib-using sample (`lower_list`) also strips punctuation, which its docstring does not mention — exactly the docstring-vs-intent gap discussed in §3.6.
+
+```python
+import json
+
+with open("samples/stack-v2-docstring-pairs.jsonl") as fh:
+    for line in fh:
+        pair = json.loads(line)
+        compile(pair["function"], "<sample>", "exec")          # every sample compiles
+        print(pair["source_repo"], pair["license"], "->", pair["docstring"].splitlines()[0])
+```
+
 ---
 ## 4. The Self-Instruct Loop (Generate Questions, Generate Solutions, Filter by Passing Tests)
 
